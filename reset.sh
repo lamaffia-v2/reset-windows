@@ -10,7 +10,7 @@ LOG=/var/log/reset-win.log
 # Reexecuta este script dentro de um pipe: toda a saída vai para a tela e para o log, com hora em cada linha
 if [ -z "$RESET_WIN_LOGGED" ]; then
   export RESET_WIN_LOGGED=1
-  bash "$0" "$@" 2>&1 | while IFS= read -r line; do printf '%s %s\n' "$(date '+%H:%M:%S')" "$line" | tee -a "$LOG"; done
+  bash "$(readlink -f "$0")" "$@" 2>&1 | while IFS= read -r line; do printf '%s %s\n' "$(date '+%H:%M:%S')" "$line" | tee -a "$LOG"; done
   exit "${PIPESTATUS[0]}"
 fi
 
@@ -42,21 +42,28 @@ fi
 command -v chntpw >/dev/null || fail "chntpw continua não instalado"
 echo "chntpw ok: $(command -v chntpw)"
 
-# 2. Encontra a partição do Windows
-step "2/5 procurando partição NTFS"
+# 2. Procura TODAS as partições NTFS e usa a que tiver Windows/System32/config/SAM
+#    (evita pegar partição de recuperação ou outra que não é o Windows)
+step "2/5 procurando a partição do Windows (NTFS com SAM)"
 lsblk -f
-PART=$(lsblk -no NAME,FSTYPE,LABEL | awk '$2=="ntfs" && $3 ~ /Windows|OS/ {print "/dev/"$1; exit}')
-[ -z "$PART" ] && PART=$(lsblk -no NAME,FSTYPE | awk '$2=="ntfs" {print "/dev/"$1; exit}')
-[ -z "$PART" ] && fail "nenhuma partição NTFS encontrada (veja a lista acima)"
-echo "Partição Windows escolhida: $PART"
-
-# 3. Corrige e monta (timeout: ntfs-3g pode travar se o Windows estiver em hibernação)
-step "3/5 ntfsfix e montagem"
-timeout 60 ntfsfix "$PART"; echo "ntfsfix saiu com código $?"
 mkdir -p /mnt/win
-timeout 60 mount -t ntfs-3g "$PART" /mnt/win \
-  || fail "montagem de $PART (Windows hibernado? Desligue pelo Windows com Desligar, sem Hibernar)"
-echo "montado em /mnt/win"
+PART=""
+for dev in $(lsblk -lno NAME,FSTYPE | awk '$2=="ntfs" {print "/dev/"$1}'); do
+  echo "testando $dev ..."
+  timeout 60 ntfsfix "$dev" >/dev/null 2>&1
+  if timeout 60 mount -t ntfs-3g "$dev" /mnt/win 2>/dev/null; then
+    if [ -f /mnt/win/Windows/System32/config/SAM ]; then
+      PART="$dev"
+      break
+    fi
+    echo "  $dev montou, mas não tem Windows/System32/config/SAM. Pulando."
+    cd /; umount /mnt/win
+  else
+    echo "  não consegui montar $dev. Pulando."
+  fi
+done
+[ -z "$PART" ] && fail "nenhuma partição com o Windows (SAM) encontrada. Veja a lista acima."
+echo "Partição Windows escolhida: $PART (montada em /mnt/win)"
 
 cd /mnt/win/Windows/System32/config || { cd /; umount /mnt/win; fail "pasta config do Windows não encontrada"; }
 ls -la SAM || fail "arquivo SAM não existe nessa partição"
